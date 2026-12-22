@@ -1,1 +1,137 @@
 
+name: Remotion Big Video Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      composition_id:
+        description: "Remotion Composition ID"
+        required: true
+        type: string
+
+      entry_point:
+        description: "Remotion entry point"
+        required: true
+        default: "src/index.ts"
+        type: string
+
+      chunk_size:
+        description: "Frames per chunk"
+        required: true
+        default: "900"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    name: Render Big Video
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Prepare Remotion Project
+        run: bash scripts/prepare.sh
+
+      - name: Install Metadata Dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          REMOTION_VERSION=$(node -p "require('remotion/package.json').version")
+          npm install --no-save \
+            "@remotion/bundler@$REMOTION_VERSION" \
+            "@remotion/renderer@$REMOTION_VERSION"
+
+      - name: Detect Composition Metadata
+        working-directory: ${{ env.PROJECT_ROOT }}
+        env:
+          ENTRY_POINT: ${{ inputs.entry_point }}
+          COMPOSITION_ID: ${{ inputs.composition_id }}
+        run: |
+          cat > detect-composition.mjs <<'EOF'
+          import path from "node:path";
+          import fs from "node:fs";
+          import { bundle } from "@remotion/bundler";
+          import { getCompositions } from "@remotion/renderer";
+
+          const entryPoint = path.resolve(process.env.ENTRY_POINT);
+          const compositionId = process.env.COMPOSITION_ID;
+
+          if (!fs.existsSync(entryPoint)) {
+            throw new Error(`Entry point not found: ${entryPoint}`);
+          }
+
+          console.log("Bundling Remotion project...");
+
+          const serveUrl = await bundle({
+            entryPoint,
+          });
+
+          const compositions = await getCompositions({
+            serveUrl,
+            inputProps: {},
+          });
+
+          const composition = compositions.find(
+            (item) => item.id === compositionId
+          );
+
+          if (!composition) {
+            throw new Error(
+              `Composition "${compositionId}" not found. Available: ${
+                compositions.map((item) => item.id).join(", ")
+              }`
+            );
+          }
+
+          if (
+            !Number.isInteger(composition.durationInFrames) ||
+            composition.durationInFrames < 1
+          ) {
+            throw new Error("Invalid composition duration.");
+          }
+
+          const envFile = process.env.GITHUB_ENV;
+
+          fs.appendFileSync(
+            envFile,
+            `TOTAL_FRAMES=${composition.durationInFrames}\n`
+          );
+
+          console.log(`Composition: ${composition.id}`);
+          console.log(`FPS: ${composition.fps}`);
+          console.log(`Duration: ${composition.durationInFrames} frames`);
+          EOF
+
+          node detect-composition.mjs
+
+      - name: Render Video Chunks
+        env:
+          ENTRY_POINT: ${{ inputs.entry_point }}
+          COMPOSITION_ID: ${{ inputs.composition_id }}
+          CHUNK_SIZE: ${{ inputs.chunk_size }}
+        run: bash scripts/render-chunks.sh
+
+      - name: Combine Video Chunks
+        run: bash scripts/combine.sh
+
+      - name: Upload Final MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotion-final-video
+          path: output/final.mp4
+          if-no-files-found: error
+          retention-days: 7
