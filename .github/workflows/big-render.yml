@@ -1,3 +1,4 @@
+
 name: Remotion Big Video Render
 
 on:
@@ -6,6 +7,7 @@ on:
       composition_id:
         description: "Remotion Composition ID"
         required: true
+        default: "Main"
         type: string
 
       entry_point:
@@ -17,7 +19,7 @@ on:
       chunk_size:
         description: "Frames per chunk"
         required: true
-        default: "900"
+        default: "1800"
         type: string
 
 permissions:
@@ -31,17 +33,23 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
 
-      - name: Install FFmpeg
+      - name: Check FFmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          if command -v ffmpeg >/dev/null 2>&1; then
+            echo "FFmpeg already available."
+            ffmpeg -version | head -n 1
+          else
+            echo "FFmpeg missing. Installing..."
+            sudo apt-get update -qq
+            sudo apt-get install -y ffmpeg
+          fi
 
       - name: Prepare Remotion Project
         run: bash scripts/prepare.sh
@@ -50,7 +58,11 @@ jobs:
         working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           REMOTION_VERSION=$(node -p "require('remotion/package.json').version")
+
           npm install --no-save \
+            --prefer-offline \
+            --no-audit \
+            --no-fund \
             "@remotion/bundler@$REMOTION_VERSION" \
             "@remotion/renderer@$REMOTION_VERSION"
 
@@ -73,16 +85,18 @@ jobs:
             throw new Error(`Entry point not found: ${entryPoint}`);
           }
 
-          console.log("Bundling Remotion project...");
+          console.log("Bundling project...");
 
           const serveUrl = await bundle({
             entryPoint,
           });
 
-          const compositions = await getCompositions({
+          const compositions = await getCompositions(
             serveUrl,
-            inputProps: {},
-          });
+            {
+              inputProps: {},
+            }
+          );
 
           const composition = compositions.find(
             (item) => item.id === compositionId
@@ -90,7 +104,7 @@ jobs:
 
           if (!composition) {
             throw new Error(
-              `Composition "${compositionId}" not found. Available: ${
+              `Composition not found: ${compositionId}. Available: ${
                 compositions.map((item) => item.id).join(", ")
               }`
             );
@@ -103,16 +117,15 @@ jobs:
             throw new Error("Invalid composition duration.");
           }
 
-          const envFile = process.env.GITHUB_ENV;
-
           fs.appendFileSync(
-            envFile,
+            process.env.GITHUB_ENV,
             `TOTAL_FRAMES=${composition.durationInFrames}\n`
           );
 
           console.log(`Composition: ${composition.id}`);
+          console.log(`Resolution: ${composition.width}x${composition.height}`);
           console.log(`FPS: ${composition.fps}`);
-          console.log(`Duration: ${composition.durationInFrames} frames`);
+          console.log(`Total frames: ${composition.durationInFrames}`);
           EOF
 
           node detect-composition.mjs
@@ -128,9 +141,10 @@ jobs:
         run: bash scripts/combine.sh
 
       - name: Upload Final MP4
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: remotion-final-video
           path: output/final.mp4
           if-no-files-found: error
           retention-days: 7
+          compression-level: 0
